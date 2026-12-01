@@ -24,10 +24,18 @@ speaks the LangGraph Platform REST dialect — so LangGraph Studio and the
 The public surface is small: **`create_app`**, **`SkeinoSettings`**,
 **`from_langgraph_json`**, **`GraphRegistry`** (all importable from `skeino`).
 
-> Targets skeino **3.0.0+** — **3.0.1+** for graphs that pause on `interrupt()`
-> (see Human-in-the-loop, below), **3.1.0+** for in-Studio traces (see
-> LangGraph Studio tracing, below), **3.1.1+** for `runs/wait` and `join`
-> output that reports a paused run. **3.0.0 is breaking:** `POST /threads/{id}/runs` no
+> Targets skeino **5.0.0+**. Per feature: **3.0.1+** for graphs that pause on
+> `interrupt()` (see Human-in-the-loop, below), **3.1.0+** for in-Studio traces
+> (see LangGraph Studio tracing, below), **3.1.1+** for `runs/wait` and `join`
+> output that reports a paused run, **4.0.0+** for joinable, resumable run
+> streams, **5.0.0+** for working message streaming and the config rules under
+> Security. **5.0.0 is breaking:** thread, state and history responses report an
+> interrupt's `value` exactly as the graph passed it (a string, number or list
+> used to arrive wrapped as `{"value": ...}`), and a run request with a config
+> key starting `__pregel` is rejected with `422`. **4.0.0 is breaking:**
+> streaming runs keep running when the client disconnects (pass
+> `on_disconnect: "cancel"` for the old behaviour), and a custom metadata store
+> must implement `touch_runs` and `fail_stale_runs`. **3.0.0 is breaking:** `POST /threads/{id}/runs` no
 > longer runs to completion — it now starts the graph in a background task and
 > returns immediately with a `pending`/`running` run. Get the old blocking
 > behavior from the new `POST /threads/{id}/runs/wait` (see Runs, below).
@@ -108,6 +116,8 @@ app = from_langgraph_json("langgraph.json")  # optional settings= overrides
 | `checkpointer_uri` | Connection string for that scheme (e.g. `postgresql://…`, a SQLite file path, `mongodb://…`). Ignored if it doesn't match the scheme. |
 | `checkpointer_options` | Extra params passed to the checkpointer builder. |
 | `allow_ephemeral_metadata` | Opt out of the startup guard that rejects a durable checkpointer paired with the in-memory metadata store (see Persistence). |
+| `run_heartbeat_seconds` / `orphaned_run_timeout_seconds` | 4.0.0+. Each process heartbeats the runs it executes (default 30 s); a run whose heartbeat is older than the timeout (default 120 s, `None` disables, at least 3x the heartbeat) is marked `error` as orphaned, so a crash no longer leaves runs in flight forever. |
+| `resumable_stream_ttl_seconds` / `resumable_stream_max_events` / `resumable_stream_max_bytes` / `resumable_stream_max_retained_runs` | 4.0.0+. How long and how much of a `stream_resumable` run's events are kept for a join to replay (defaults: 600 s, 10,000 events, 16 MiB, 16 finished runs per worker). |
 | `default_assistant_id` | The served assistant (key in `graphs`). |
 | `assistant_name` / `assistant_description` / `assistant_namespace` | Assistant identity (the namespace derives the assistant's deterministic UUID). |
 | `server_title` / `server_description` / `server_version` / `welcome_message` | Presentation. |
@@ -164,8 +174,11 @@ supported metadata scheme or set `allow_ephemeral_metadata=True` (see below).
 
 skeino forwards each requested `stream_mode` faithfully, like a real LangGraph
 server: `values` (full state per super-step), `updates` (per-node deltas),
-`custom` (graph-emitted events). `values` and `updates` are passed through a
-fail-closed output-key filter so internal state never leaks.
+`custom` (graph-emitted events), `messages-tuple` (LLM tokens as `[chunk,
+metadata]`, which is what the JS `useStream` requests; 5.0.0+, before that it
+produced no events) and the older `messages`. With `stream_subgraphs`, a
+subgraph's events are named `mode|namespace` (5.0.0+). `values` and `updates`
+are passed through an output-key filter (see Security, below).
 
 For low-bandwidth live UIs, have clients request `["updates", "custom"]` instead
 of `["values"]` (each node's new message only, no full-history re-send), and emit
@@ -235,8 +248,13 @@ Or raw HTTP. Key endpoints:
   (3.1.1+; see Human-in-the-loop). `POST /threads/{id}/runs/{run_id}/cancel?action=interrupt|rollback`
   cancels it (`rollback` also deletes the run row); `DELETE
   /threads/{id}/runs/{run_id}` removes a terminal run (409 if still active).
-  `POST /threads/{id}/runs/stream` streams SSE (`event:`/`data:` frames).
-  `GET /threads/{id}/runs` lists them.
+  `POST /threads/{id}/runs/stream` streams SSE (`event:`/`data:` frames); the run
+  keeps going if the client disconnects unless `on_disconnect: "cancel"`
+  (4.0.0+). Create it with `stream_resumable: true` and
+  `GET /threads/{id}/runs/{run_id}/stream` joins it later, replaying events after
+  the `Last-Event-ID` header (`-1` = from the start) and then tailing live ones
+  (4.0.0+; the `useStream` `reconnectOnMount` path). `GET /threads/{id}/runs`
+  lists runs.
 - **Assistants / meta:** `POST /assistants/search`,
   `GET /assistants/{id}/schemas`, `GET /api/health`, `GET /info`.
 
@@ -274,14 +292,38 @@ pause on the way to the client):
   `{"command": {"resume": <decision>}}`; `interrupt()` returns `<decision>` when
   the node replays.
 
-Output-schema filtering never strips `__interrupt__` — reserved dunder channels
-are protocol, not graph state.
+Output-schema filtering never strips `__interrupt__`: it is protocol, not graph
+state. From 5.0.0 thread, state and history responses report the interrupt's
+`value` exactly as passed to `interrupt()`, as run output and stream events
+already did.
 
 Run options on `POST /runs[/wait|/stream]`: `input` **or** `command` (resume),
 `stream_mode` (`values`/`updates`/`messages`/`events`/…), `multitask_strategy`
 (`enqueue` default; `reject` → 409 when busy; `interrupt` cancels the active
 run; `rollback` cancels **and deletes** it), `if_not_exists: "create"` to
 auto-create the thread.
+
+## Security: what a caller controls (5.0.0+)
+
+skeino has no built-in auth; put it in front (see the deployment guide).
+Authenticated callers still control the *contents* of a run request:
+
+- **Thread and checkpoint.** The thread in the URL and the request's `checkpoint`
+  always win over `config`. `thread_id` and, when `checkpoint` names one,
+  `checkpoint_id` / `checkpoint_ns` / `checkpoint_map` in `config` are ignored,
+  and so are `run_id` and `thread_id` in `config.metadata`. Ignored keys are
+  logged by name. Before 5.0.0 a `config.thread_id` moved a run to another
+  thread (GHSA-m22q-cgrf-4353), so upgrade.
+- **Identity values.** `config`, `context` and `metadata` come from the caller.
+  skeino does not set `langgraph_auth_user`, `assistant_id` or `graph_id` as a
+  LangGraph server does, so a graph must not trust them for permissions unless
+  the layer in front removes or overwrites them (top level of `config` as well
+  as `config.configurable`).
+- **Output schema.** It hides state from `values` and `updates` events, run
+  output (`wait`, `join`) and thread reads. It does **not** cover the
+  `checkpoints`, `tasks`, `debug` and `events` stream modes, `custom`, the
+  message modes, or `GET /threads/{id}/state`. A deployment that must not expose
+  hidden state should refuse those stream modes in front of skeino.
 
 ## v1 scope & gotchas
 
@@ -293,8 +335,9 @@ auto-create the thread.
   for single-process deployments only.
 - Background runs (3.0.0+) live in the server process's own `asyncio` event
   loop, not a durable job queue — a graceful shutdown marks in-flight runs
-  `interrupted`, but a crash loses them. Not a fit for a multi-process/worker
-  deployment expecting cross-process run recovery.
+  `interrupted`, and from 4.0.0 a crashed process's runs are marked `error` as
+  orphaned once their heartbeat goes stale, but the run itself is lost. Not a
+  fit for a deployment expecting cross-process run recovery.
 - In-memory persistence (`checkpointer_scheme="memory"`, the default) is **not
   durable** — pick a durable scheme (`postgres`/`sqlite`/`mongodb`) for anything
   real, and install its extra.
