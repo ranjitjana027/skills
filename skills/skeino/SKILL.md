@@ -24,12 +24,14 @@ speaks the LangGraph Platform REST dialect — so LangGraph Studio and the
 The public surface is small: **`create_app`**, **`SkeinoSettings`**,
 **`from_langgraph_json`**, **`GraphRegistry`** (all importable from `skeino`).
 
-> Targets skeino **5.0.0+**. Per feature: **3.0.1+** for graphs that pause on
+> Targets skeino **5.1.0+**. Per feature: **3.0.1+** for graphs that pause on
 > `interrupt()` (see Human-in-the-loop, below), **3.1.0+** for in-Studio traces
 > (see LangGraph Studio tracing, below), **3.1.1+** for `runs/wait` and `join`
 > output that reports a paused run, **4.0.0+** for joinable, resumable run
 > streams, **5.0.0+** for working message streaming and the config rules under
-> Security. **5.0.0 is breaking:** thread, state and history responses report an
+> Security, **5.1.0+** for the `assistant_id`/`graph_id` a run's graph receives
+> (see Security) and for `NaN`/`Infinity` sent as `null` in SSE events.
+> **5.0.0 is breaking:** thread, state and history responses report an
 > interrupt's `value` exactly as the graph passed it (a string, number or list
 > used to arrive wrapped as `{"value": ...}`), and a run request with a config
 > key starting `__pregel` is rejected with `422`. **4.0.0 is breaking:**
@@ -178,7 +180,9 @@ server: `values` (full state per super-step), `updates` (per-node deltas),
 metadata]`, which is what the JS `useStream` requests; 5.0.0+, before that it
 produced no events) and the older `messages`. With `stream_subgraphs`, a
 subgraph's events are named `mode|namespace` (5.0.0+). `values` and `updates`
-are passed through an output-key filter (see Security, below).
+are passed through an output-key filter (see Security, below). Non-finite
+floats (`NaN`, `Infinity`) in state are sent as `null` (5.1.0+; before that SSE
+data carried bare tokens that strict JSON parsers reject).
 
 For low-bandwidth live UIs, have clients request `["updates", "custom"]` instead
 of `["values"]` (each node's new message only, no full-history re-send), and emit
@@ -315,10 +319,12 @@ Authenticated callers still control the *contents* of a run request:
   logged by name. Before 5.0.0 a `config.thread_id` moved a run to another
   thread (GHSA-m22q-cgrf-4353), so upgrade.
 - **Identity values.** `config`, `context` and `metadata` come from the caller.
-  skeino does not set `langgraph_auth_user`, `assistant_id` or `graph_id` as a
-  LangGraph server does, so a graph must not trust them for permissions unless
-  the layer in front removes or overwrites them (top level of `config` as well
-  as `config.configurable`).
+  From 5.1.0 skeino sets `assistant_id` and `graph_id` in `config.configurable`
+  and `config.metadata` as a LangGraph server does, replacing (and logging) any
+  value the caller sent there, and `runtime.server_info` is no longer `None`.
+  It does not set `langgraph_auth_user`, so a graph must not trust that or any
+  other caller-supplied key for permissions unless the layer in front removes
+  or overwrites it (top level of `config` as well as `config.configurable`).
 - **Output schema.** It hides state from `values` and `updates` events, run
   output (`wait`, `join`) and thread reads. It does **not** cover the
   `checkpoints`, `tasks`, `debug` and `events` stream modes, `custom`, the
